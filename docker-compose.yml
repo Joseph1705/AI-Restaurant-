@@ -1,0 +1,55 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: restaurant_ai_db
+    environment:
+      POSTGRES_DB: restaurant_ai
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Backend API (Node.js + Express)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: restaurant_ai_backend
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=restaurant_ai
+      - DB_USER=postgres
+      - DB_PASSWORD=${DB_PASSWORD:-postgres}
+      - JWT_SECRET=${JWT_SECRET}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - WHATSAPP_NUMBER=${WHATSAPP_NUMBER}
+      - WHATSAPP_SESSION_PATH=/app/whatsapp-session
+      - FRONTEND_URL=http://localhost:5173
+      - SHWARY_API_URL=${SHWARY_API_URL}
+      - SHWARY_MERCHANT_ID=${SHWARY_MERCHANT_ID}
+      - SHWARY_API_KEY=${SHWARY_API_KEY}
+    ports:
+      - "3001:3001"
+    volumes:
+      - whatsapp_session:/app/whatsapp-session
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  whatsapp_session:

@@ -1,0 +1,317 @@
+const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+const QRCode = require('qrcode');
+const fs = require('fs');
+const path = require('path');
+const { Restaurant, Table, MenuItem, Customer } = require('../models');
+
+// Lazy load to avoid circular dependency
+let sessionService = null;
+let orderParser = null;
+
+const getSessionService = () => {
+  if (!sessionService) {
+    sessionService = require('../services/sessionService');
+  }
+  return sessionService;
+};
+
+const getOrderParser = () => {
+  if (!orderParser) {
+    orderParser = require('../ai/orderParser');
+  }
+  return orderParser;
+};
+
+let client = null;
+let isReady = false;
+let currentQR = null;
+
+const initialize = () => {
+  // Use fixed session path
+  const sessionPath = process.env.WHATSAPP_SESSION_PATH || './whatsapp-session';
+  
+  // Ensure session directory exists
+  const fs = require('fs');
+  if (!fs.existsSync(sessionPath)) {
+    fs.mkdirSync(sessionPath, { recursive: true });
+  }
+  
+  // Chrome path for Docker Alpine
+  const chromePath = process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/chromium-browser';
+  
+  client = new Client({
+    authStrategy: new LocalAuth({
+      dataPath: sessionPath,
+      backup: false
+    }),
+    puppeteer: {
+      headless: true,
+      executablePath: chromePath,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-web-security',
+        '--disable-features=IsolateOrigins,site-per-process',
+        '--window-size=1920,1080',
+        '--remote-debugging-port=9222'
+      ]
+    }
+  });
+
+  // Debug: Log state changes
+  client.on('change_state', (state) => {
+    console.log('📱 WhatsApp state changed:', state);
+  });
+
+  // Debug: Log loading screen
+  client.on('loading_screen', (percent, message) => {
+    console.log(`📱 WhatsApp loading: ${percent}% - ${message}`);
+  });
+
+  // Debug: Log any auth failures in detail
+  client.on('auth_failure', (msg) => {
+    console.error('❌ Échec authentification WhatsApp:', msg);
+    if (global.io) {
+      global.io.emit('whatsapp:auth_failure', msg);
+    }
+  });
+
+  // Debug: Log disconnections with details
+  client.on('disconnected', (reason) => {
+    console.log('❌ Client WhatsApp déconnecté:', reason);
+    isReady = false;
+    if (global.io) {
+      global.io.emit('whatsapp:disconnected', reason);
+    }
+  });
+
+  client.on('qr', async (qr) => {
+    currentQR = qr;
+    console.log('📱 QR Code WhatsApp généré. Scannez avec votre téléphone:');
+    
+    // Generate actual QR code image
+    try {
+      const qrImagePath = path.join(__dirname, '../../whatsapp-qr.png');
+      await QRCode.toFile(qrImagePath, qr, {
+        width: 300,
+        margin: 2,
+        color: {
+          dark: '#000000',
+          light: '#FFFFFF'
+        }
+      });
+      console.log(`✅ QR Code image saved to: ${qrImagePath}`);
+      console.log(`📍 You can also view it at: http://localhost:3001/api/whatsapp/qr`);
+    } catch (err) {
+      console.error('Error generating QR image:', err);
+    }
+    
+    console.log(qr);
+    
+    // Emit event for frontend
+    if (global.io) {
+      const qrDataUrl = await QRCode.toDataURL(qr);
+      global.io.emit('whatsapp:qr', qrDataUrl);
+    }
+  });
+
+  client.on('ready', () => {
+    console.log('✅ Client WhatsApp connecté et prêt!');
+    isReady = true;
+    if (global.io) {
+      global.io.emit('whatsapp:ready');
+    }
+  });
+
+  client.on('authenticated', () => {
+    console.log('✅ Authentification WhatsApp réussie');
+    if (global.io) {
+      global.io.emit('whatsapp:authenticated');
+    }
+  });
+
+  client.on('auth_failure', (msg) => {
+    console.error('❌ Échec authentification WhatsApp:', msg);
+    if (global.io) {
+      global.io.emit('whatsapp:auth_failure', msg);
+    }
+  });
+
+  client.on('disconnected', (reason) => {
+    console.log('❌ Client WhatsApp déconnecté:', reason);
+    isReady = false;
+    if (global.io) {
+      global.io.emit('whatsapp:disconnected', reason);
+    }
+  });
+
+  client.on('message', async (message) => {
+    console.log('📩 MESSAGE RECEIVED:', message.from, message.body);
+    try {
+      await handleIncomingMessage(message);
+    } catch (error) {
+      console.error('Erreur traitement message:', error);
+    }
+  });
+
+  // Debug: Log incoming calls
+  client.on('incoming_call', (call) => {
+    console.log('📞 Incoming call:', call);
+  });
+
+  console.log('🔄 Initialisation du client WhatsApp...');
+  client.initialize();
+};
+
+const handleIncomingMessage = async (message) => {
+  const from = message.from;
+  const body = message.body.trim();
+  
+  console.log(`📩 Message de ${from}: ${body}`);
+  
+  // Log message
+  if (global.io) {
+    global.io.emit('whatsapp:message', { from, body });
+  }
+
+  // Get or create customer directly to avoid circular dependency
+  let customer = await Customer.findOne({ where: { phone: from } });
+  if (!customer) {
+    customer = await Customer.create({ phone: from });
+  }
+  
+  // Get active session
+  const sessionSvc = getSessionService();
+  let session = await sessionSvc.getActiveSession(from);
+  
+  // Check if this is a table initialization message
+  const tableMatch = body.match(/table\s*(\d+)/i);
+  const tableNumber = tableMatch ? parseInt(tableMatch[1]) : null;
+  
+  if (!session && tableNumber) {
+    // Find table
+    const table = await Table.findOne({ 
+      where: { number: tableNumber, isActive: true },
+      include: [{ model: Restaurant, as: 'restaurant' }]
+    });
+    
+    if (table) {
+      // Create new session
+      session = await sessionSvc.createSession(table, customer);
+      
+      // Send welcome message with menu
+      const menuItems = await MenuItem.findAll({
+        where: { restaurantId: table.restaurantId, available: true },
+        limit: 10
+      });
+      
+      const parser = getOrderParser();
+      const welcomeMsg = await parser.generateWelcomeMessage(
+        table.restaurant.name,
+        table.number,
+        menuItems
+      );
+      
+      await sendMessage(from, welcomeMsg);
+      return;
+    }
+  }
+  
+  if (!session) {
+    await sendMessage(from, 'Désolé, aucune session active. Veuillez scanner le QR code de votre table pour commencer.');
+    return;
+  }
+  
+  // Update session activity
+  await sessionSvc.updateSessionActivity(session.id);
+  
+  // Process the order message
+  const parser = getOrderParser();
+  const result = await parser.analyzeOrder(
+    body, 
+    session.tableId, 
+    session.table?.restaurantId || (await Table.findByPk(session.tableId))?.restaurantId
+  );
+  
+  if (result.type === 'order' && result.items && result.items.length > 0) {
+    // Create the order
+    const order = await sessionSvc.createOrderFromAI(session, result.items);
+    
+    // Format confirmation message nicely
+    let confirmationMsg = `✅ *Commande confirmée!*\n\n`;
+    confirmationMsg += `📋 *Détails:*\n`;
+    result.items.forEach((item, index) => {
+      const itemName = item.nom || item.name || item.item || 'Article';
+      const qty = item.quantite || item.quantity || 1;
+      confirmationMsg += `${index + 1}. ${itemName} x${qty}\n`;
+    });
+    confirmationMsg += `\n💰 *Total: ${order.total} DH*\n\n`;
+    confirmationMsg += `_Choisissez votre mode de paiement:_`;
+    confirmationMsg += `\n💵 Espèces`;
+    confirmationMsg += `\n📱 Mobile Money`;
+    
+    await sendMessage(from, confirmationMsg);
+  } else if (result.clarification) {
+    // Ask for clarification
+    await sendMessage(from, `📝 ${result.clarification}`);
+  } else if (result.response) {
+    await sendMessage(from, result.response);
+  }
+};
+
+const sendMessage = async (to, content) => {
+  if (!client || !isReady) {
+    console.error('Client WhatsApp non prêt');
+    return;
+  }
+  
+  try {
+    await client.sendMessage(to, content);
+    console.log(`📤 Message envoyé à ${to}`);
+  } catch (error) {
+    console.error('Erreur envoi message:', error);
+  }
+};
+
+const sendOrderStatus = async (phone, orderId, status, message) => {
+  const statusMessages = {
+    confirmed: '✅ Commande confirmée!',
+    preparing: '👨‍🍳 Votre commande est en préparation',
+    ready: '🍽️ Votre commande est prête! Le serveur arrive.',
+    delivered: '✅ Commande livrée. Bon appétit!',
+    cancelled: '❌ Commande annulée.'
+  };
+  
+  const msg = `${statusMessages[status] || status}\n\nNuméro de commande: ${orderId}\n${message || ''}`;
+  await sendMessage(phone, msg);
+};
+
+const sendReceipt = async (phone, receipt) => {
+  await sendMessage(phone, receipt);
+};
+
+const getStatus = () => {
+  return {
+    ready: isReady,
+    clientInitialized: client !== null,
+    qrAvailable: currentQR !== null
+  };
+};
+
+const getQR = async () => {
+  if (!currentQR) {
+    return null;
+  }
+  return await QRCode.toDataURL(currentQR);
+};
+
+module.exports = {
+  initialize,
+  sendMessage,
+  sendOrderStatus,
+  sendReceipt,
+  getStatus,
+  getQR
+};

@@ -1,0 +1,280 @@
+const axios = require('axios');
+const { MenuItem, Restaurant } = require('../models');
+
+const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
+
+class OrderParserAI {
+  constructor() {
+    // FREE model - no credit required
+    this.model = 'openrouter/free';
+  }
+
+  async analyzeOrder(message, tableId, restaurantId) {
+    try {
+      // Get menu for context
+      const menuItems = await MenuItem.findAll({
+        where: { restaurantId, available: true },
+        attributes: ['id', 'name', 'description', 'price', 'category']
+      });
+      
+      const restaurant = await Restaurant.findByPk(restaurantId);
+      const currency = restaurant?.settings?.currencySymbol || 'DH';
+
+      const menuContext = menuItems.map(item => 
+        `- ${item.name}: ${item.price} ${currency} (${item.category})`
+      ).join('\n');
+
+      const systemPrompt = `Tu es un assistant de commande de restaurant très conversationnel et amical.
+Tu dois aider les clients à passer leur commande de manière naturelle.
+
+MENU DU RESTAURANT:
+${menuContext}
+
+INSTRUCTIONS:
+1. Comprends ce que le client veut commander
+2. Liste les articles détectés de manière claire
+3. Calcule le total si possible
+4. Demande confirmation au client
+5. Sois polis et serviables en français
+
+RÈGLES TRÈS IMPORTANTES:
+- Ne renvoie JAMAIS de JSON brut au client
+- Utilise TOUJOURS un format de réponse conversationnel et lisible
+- Format préféré: phrase simple listant ce que tu as compris
+- Exemple: "Parfait! J'ai noté: 1 Burger Classique (45 DH), 1 Coca-Cola (10 DH). Total: 55 DH. Est-ce correct?"
+- Si quelque chose n'est pas clair, pose une question simple
+
+Si le client pose une question (pas une commande), réponds normalement en français de manière conversationnelle.`;
+
+      const response = await axios.post(
+        OPENROUTER_API_URL,
+        {
+          model: this.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: message }
+          ],
+          max_tokens: 1000,
+          temperature: 0.3
+        },
+        {
+          headers: {
+            'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': 'https://restaurant-ai.local',
+            'X-Title': 'Restaurant AI'
+          }
+        }
+      );
+
+      const content = response.data.choices[0].message.content;
+      
+      // Try to parse JSON from response
+      try {
+        // Find JSON in response - remove "json" prefix if present
+        const cleanContent = content.replace(/^json\s*/i, '');
+        const jsonMatch = cleanContent.match(/\{[\s\S]*\}/);
+        
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          
+          // Handle different JSON structures - look for items, commande, order, products
+          const items = parsed.items || parsed.commande || parsed.order || parsed.products || parsed.commande || [];
+          
+          // Format order items nicely for user response
+          let formattedResponse = '';
+          if (items && items.length > 0) {
+            let total = 0;
+            formattedResponse = '📋 *Commande détectée:*\n\n';
+            items.forEach((item, index) => {
+              const itemName = item.nom || item.name || item.article || item.item || 'Article';
+              const qty = item.quantite || item.quantity || item.qte || 1;
+              const price = item.prix || item.price || 0;
+              total += price * qty;
+              formattedResponse += `${index + 1}. *${itemName}* x${qty}`;
+              if (price > 0) {
+                formattedResponse += ` - ${price * qty} DH`;
+              }
+              if (item.specialInstructions || item.instructions || item.note) {
+                formattedResponse += `\n   ↳ ${item.specialInstructions || item.instructions || item.note}`;
+              }
+              formattedResponse += '\n';
+            });
+            if (total > 0) {
+              formattedResponse += `\n💰 *Total: ${total} DH*`;
+            }
+            formattedResponse += '\n\nEst-ce correct?';
+          }
+          
+          return {
+            success: true,
+            type: parsed.type || 'order',
+            items: items,
+            clarification: parsed.clarification,
+            response: formattedResponse || parsed.response || cleanContent
+          };
+        }
+      } catch (parseError) {
+        console.error('JSON parse error:', parseError.message);
+        // If JSON parsing fails, return the raw content as a general response
+      }
+      
+      // Check if it's asking for clarification
+      if (content.includes('?') || content.toLowerCase().includes('préciser') || 
+          content.toLowerCase().includes('quel') || content.toLowerCase().includes('laquelle')) {
+        return {
+          success: true,
+          type: 'clarification',
+          response: content
+        };
+      }
+
+      return {
+        success: true,
+        type: 'general',
+        response: content
+      };
+    } catch (error) {
+      console.error('Erreur analyse IA:', error.message);
+      console.error('Status:', error.response?.status);
+      
+      // Fallback to simple parsing
+      return this.fallbackParse(message);
+    }
+  }
+
+  fallbackParse(message) {
+    // Simple rule-based parsing for common orders
+    const menuKeywords = {
+      'burger': ['burger classique', 'burger cheese', 'burger chicken'],
+      'coca': ['coca', 'coca-cola'],
+      'fanta': ['fanta'],
+      'eau': ['eau', 'eau minérale'],
+      'jus': ['jus', 'jus d\'orange'],
+      'frites': ['frites', 'frites standards', 'frites fromage'],
+      'salade': ['salade', 'salade mixte'],
+      'nachos': ['nachos'],
+      'tiramisu': ['tiramisu'],
+      'crème': ['crème', 'crème brûlée']
+    };
+    
+    const items = [];
+    const lowerMessage = message.toLowerCase();
+    
+    // Try to detect quantities
+    const quantityMatch = message.match(/(\d+)\s*(?:x|×)?/g);
+    let quantity = 1;
+    if (quantityMatch && quantityMatch.length > 0) {
+      quantity = parseInt(quantityMatch[0]) || 1;
+    }
+    
+    // Match menu items
+    for (const [category, keywords] of Object.entries(menuKeywords)) {
+      for (const keyword of keywords) {
+        if (lowerMessage.includes(keyword)) {
+          items.push({
+            name: keyword,
+            quantity: quantity,
+            instructions: null
+          });
+          break;
+        }
+      }
+    }
+    
+    if (items.length > 0) {
+      return {
+        success: true,
+        type: 'order',
+        items: items,
+        response: null
+      };
+    }
+    
+    return {
+      success: true,
+      type: 'fallback',
+      response: 'Je n\'ai pas bien compris votre commande. Pouvez-vous la reformuler?\n\nExemple: "1 burger classique et 1 coca"',
+      items: []
+    };
+  }
+
+  async generateReceipt(order, items, restaurant) {
+    try {
+      const currency = restaurant?.settings?.currencySymbol || 'DH';
+      
+      const itemsText = items.map(item => 
+        `${item.quantity}x ${item.menuItem.name} - ${item.subtotal} ${currency}`
+      ).join('\n');
+
+      const systemPrompt = `Tu génères un reçu de commande de restaurant en français.
+Formatrice le reçu de manière professionnelle.`;
+
+      const response = await axios.post(
+        OPENROUTER_API_URL,
+        {
+          model: this.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: `Génère un reçu pour:
+Table: ${order.tableId}
+Articles:
+${itemsText}
+Total: ${order.total} ${currency}
+Mode paiement: ${order.paymentMethod === 'cash' ? 'Espèces' : 'Mobile Money'}` }
+          ],
+          max_tokens: 500
+        },
+        {
+          headers: {
+            'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': 'https://restaurant-ai.local',
+            'X-Title': 'Restaurant AI'
+          }
+        }
+      );
+
+      return response.data.choices[0].message.content;
+    } catch (error) {
+      // Fallback receipt format
+      const itemsText = items.map(item => 
+        `${item.quantity}x ${item.menuItem.name} - ${item.subtotal} DH`
+      ).join('\n');
+      
+      return `═══════════════════════════
+    REÇU - Table ${order.tableId}
+═══════════════════════════
+${itemsText}
+
+───────────────────────────
+TOTAL: ${order.total} DH
+Mode paiement: ${order.paymentMethod === 'cash' ? 'Espèces' : 'Mobile Money'}
+═══════════════════════════
+
+Statut: Commande ${order.status}
+Merci de votre commande!`;
+    }
+  }
+
+  async generateWelcomeMessage(restaurantName, tableNumber, menuItems) {
+    const currency = 'DH';
+    
+    const menuPreview = menuItems.slice(0, 5).map(item => 
+      `- ${item.name}: ${item.price} ${currency}`
+    ).join('\n');
+
+    return `🍽️ Bienvenue au ${restaurantName}!
+Table ${tableNumber}
+
+Envoyez votre commande en langage naturel.
+Exemple: "2 burgers, 1 coca, sans oignons"
+
+🍕 Voici quelques suggestions:
+${menuPreview}
+
+...et bien plus encore!`;
+  }
+}
+
+module.exports = new OrderParserAI();
